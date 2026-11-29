@@ -20,6 +20,10 @@ jobs:
       - name: Aceptar licencias Android SDK
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
+      - name: Reparar namespace XML
+        run: python3 -c "p='app/src/main/AndroidManifest.xml'; open(p,'w').write(open(p).read().replace('http://android.com', 'http://'+'schemas.'+'android.com'+'/apk/res/android'))"
+
+
       - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v3
         with:
