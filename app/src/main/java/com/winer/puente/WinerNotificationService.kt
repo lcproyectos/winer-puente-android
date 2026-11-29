@@ -10,11 +10,14 @@ import android.service.notification.StatusBarNotification
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 class WinerNotificationService : NotificationListenerService() {
 
-    private val mensajesProcesados = HashSet<String>()
+    private val ultimoMensajePorChat = ConcurrentHashMap<String, String>()
+    private val ultimaRespuestaBot = ConcurrentHashMap<String, String>()
+    private val tiempoUltimaRespuesta = ConcurrentHashMap<String, Long>()
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
@@ -31,39 +34,56 @@ class WinerNotificationService : NotificationListenerService() {
             3 -> true
             else -> false
         }
-        if (!permitido) {
-            guardarLog(prefs, "Ignorado ($pkg) por modo=$modo")
-            return
-        }
+        if (!permitido) return
 
         if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
         val extras = sbn.notification.extras
-        val remitente = extras.getString(Notification.EXTRA_TITLE) ?: return
-        val mensaje = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: return
+        val remitente = extras.getString(Notification.EXTRA_TITLE)?.trim() ?: return
+        val mensaje = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: return
 
-        val claveUnica = "${sbn.key}_${sbn.postTime}_$mensaje"
-        if (mensajesProcesados.contains(claveUnica)) return
-        mensajesProcesados.add(claveUnica)
-        if (mensajesProcesados.size > 100) mensajesProcesados.clear()
+        if (remitente.isEmpty() || mensaje.isEmpty()) return
 
-        val accionResponder = buscarAccionResponder(sbn.notification)
-        if (accionResponder == null) {
-            guardarLog(prefs, "Leído de $remitente, pero WhatsApp no dio botón Responder")
+        // 1. Bloquear si el texto coincide o contiene parte de la última respuesta del bot
+        val respAnterior = ultimaRespuestaBot[remitente]
+        if (respAnterior != null && (mensaje == respAnterior || respAnterior.contains(mensaje) || mensaje.contains(respAnterior.take(25)))) {
             return
         }
 
+        // 2. Bloquear textos típicos del propio bot WINER
+        if (mensaje.contains("WINER") || mensaje.contains("Catálogo Técnico Oficial") || mensaje.contains("calculo el valor referencial") || mensaje.startsWith("Tú:") || mensaje.startsWith("You:")) {
+            return
+        }
+
+        // 3. Ignorar si es exactamente el mismo mensaje que ya se procesó
+        if (ultimoMensajePorChat[remitente] == mensaje) {
+            return
+        }
+
+        // 4. Cooldown de 6 segundos por chat
+        val ahora = System.currentTimeMillis()
+        val ultimoTiempo = tiempoUltimaRespuesta[remitente] ?: 0L
+        if (ahora - ultimoTiempo < 6000) {
+            return
+        }
+
+        val accionResponder = buscarAccionResponder(sbn.notification) ?: return
         val serverUrl = prefs.getString("url", "") ?: return
-        guardarLog(prefs, "Enviando a IA: $remitente -> $mensaje")
+        if (serverUrl.isEmpty()) return
+
+        ultimoMensajePorChat[remitente] = mensaje
+        tiempoUltimaRespuesta[remitente] = ahora
+        val notifKey = sbn.key
 
         thread {
             try {
-                val respuestaIa = consultarServidor(serverUrl, remitente, mensaje)
+                val respuestaIa = consultarServidor(serverUrl, remitente, mensaje).trim()
                 if (respuestaIa.isNotEmpty()) {
+                    ultimaRespuestaBot[remitente] = respuestaIa
+                    tiempoUltimaRespuesta[remitente] = System.currentTimeMillis()
                     enviarRespuestaNotificacion(accionResponder, respuestaIa)
-                    guardarLog(prefs, "✅ Respondido a $remitente")
-                } else {
-                    guardarLog(prefs, "⚠️ Servidor devolvió vacío")
+                    try { cancelNotification(notifKey) } catch (_: Exception) {}
+                    guardarLog(prefs, "✅ Respondido una vez a $remitente")
                 }
             } catch (e: Exception) {
                 guardarLog(prefs, "❌ Error: ${e.message}")
