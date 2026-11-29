@@ -21,42 +21,58 @@ class WinerNotificationService : NotificationListenerService() {
         val prefs = getSharedPreferences("WinerPrefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("activo", true)) return
 
-        val modo = prefs.getInt("modo", 1)
         val pkg = sbn.packageName
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
 
+        val modo = prefs.getInt("modo", 3)
         val permitido = when (modo) {
             1 -> pkg == "com.whatsapp.w4b"
             2 -> pkg == "com.whatsapp"
-            3 -> pkg == "com.whatsapp.w4b" || pkg == "com.whatsapp"
+            3 -> true
             else -> false
         }
-        if (!permitido) return
+        if (!permitido) {
+            guardarLog(prefs, "Ignorado ($pkg) por modo=$modo")
+            return
+        }
+
+        if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
         val extras = sbn.notification.extras
         val remitente = extras.getString(Notification.EXTRA_TITLE) ?: return
         val mensaje = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: return
-
-        if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
         val claveUnica = "${sbn.key}_${sbn.postTime}_$mensaje"
         if (mensajesProcesados.contains(claveUnica)) return
         mensajesProcesados.add(claveUnica)
         if (mensajesProcesados.size > 100) mensajesProcesados.clear()
 
-        val accionResponder = buscarAccionResponder(sbn.notification) ?: return
+        val accionResponder = buscarAccionResponder(sbn.notification)
+        if (accionResponder == null) {
+            guardarLog(prefs, "Leído de $remitente, pero WhatsApp no dio botón Responder")
+            return
+        }
+
         val serverUrl = prefs.getString("url", "") ?: return
-        if (serverUrl.isEmpty()) return
+        guardarLog(prefs, "Enviando a IA: $remitente -> $mensaje")
 
         thread {
             try {
                 val respuestaIa = consultarServidor(serverUrl, remitente, mensaje)
                 if (respuestaIa.isNotEmpty()) {
                     enviarRespuestaNotificacion(accionResponder, respuestaIa)
+                    guardarLog(prefs, "✅ Respondido a $remitente")
+                } else {
+                    guardarLog(prefs, "⚠️ Servidor devolvió vacío")
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                guardarLog(prefs, "❌ Error: ${e.message}")
             }
         }
+    }
+
+    private fun guardarLog(prefs: android.content.SharedPreferences, texto: String) {
+        prefs.edit().putString("ultimo_log", texto).apply()
     }
 
     private fun buscarAccionResponder(notification: Notification): Notification.Action? {
@@ -70,27 +86,19 @@ class WinerNotificationService : NotificationListenerService() {
     }
 
     private fun consultarServidor(urlStr: String, sender: String, message: String): String {
-        val url = URL(urlStr)
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-        conn.doOutput = true
-        conn.connectTimeout = 15000
-        conn.readTimeout = 20000
-
-        val jsonBody = JSONObject().apply {
-            put("sender", sender)
-            put("message", message)
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            doOutput = true
+            connectTimeout = 20000
+            readTimeout = 25000
         }
-
-        conn.outputStream.use { os ->
-            os.write(jsonBody.toString().toByteArray(Charsets.UTF_8))
-        }
+        val jsonBody = JSONObject().put("sender", sender).put("message", message)
+        conn.outputStream.use { it.write(jsonBody.toString().toByteArray(Charsets.UTF_8)) }
 
         if (conn.responseCode == 200) {
             val respuestaTexto = conn.inputStream.bufferedReader().use { it.readText() }
-            val jsonResp = JSONObject(respuestaTexto)
-            return jsonResp.optString("reply", "")
+            return JSONObject(respuestaTexto).optString("reply", "")
         }
         return ""
     }
