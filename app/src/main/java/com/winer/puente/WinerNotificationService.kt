@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -39,28 +40,38 @@ class WinerNotificationService : NotificationListenerService() {
         if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
         val extras = sbn.notification.extras
+
+        // 1. FILTRO ANTI-GRUPOS: Ignorar conversaciones grupales
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)) return
+        }
+        if (extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE) != null) {
+            return
+        }
+
         val remitente = extras.getString(Notification.EXTRA_TITLE)?.trim() ?: return
         val mensaje = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: return
 
-        if (remitente.isEmpty() || mensaje.isEmpty()) return
+        // En versiones anteriores de WhatsApp, los grupos llevan ":" en el título (Ej: "Grupo Ventas: Juan")
+        if (remitente.contains(":") || remitente.isEmpty() || mensaje.isEmpty()) return
 
-        // 1. Bloquear si el texto coincide o contiene parte de la última respuesta del bot
+        // 2. Bloquear si el texto coincide o contiene parte de la última respuesta del bot
         val respAnterior = ultimaRespuestaBot[remitente]
         if (respAnterior != null && (mensaje == respAnterior || respAnterior.contains(mensaje) || mensaje.contains(respAnterior.take(25)))) {
             return
         }
 
-        // 2. Bloquear textos típicos del propio bot WINER
+        // 3. Bloquear textos típicos del propio bot WINER
         if (mensaje.contains("WINER") || mensaje.contains("Catálogo Técnico Oficial") || mensaje.contains("calculo el valor referencial") || mensaje.startsWith("Tú:") || mensaje.startsWith("You:")) {
             return
         }
 
-        // 3. Ignorar si es exactamente el mismo mensaje que ya se procesó
+        // 4. Ignorar si es exactamente el mismo mensaje que ya se procesó
         if (ultimoMensajePorChat[remitente] == mensaje) {
             return
         }
 
-        // 4. Cooldown de 6 segundos por chat
+        // 5. Cooldown de 6 segundos por chat
         val ahora = System.currentTimeMillis()
         val ultimoTiempo = tiempoUltimaRespuesta[remitente] ?: 0L
         if (ahora - ultimoTiempo < 6000) {
@@ -83,7 +94,7 @@ class WinerNotificationService : NotificationListenerService() {
                     tiempoUltimaRespuesta[remitente] = System.currentTimeMillis()
                     enviarRespuestaNotificacion(accionResponder, respuestaIa)
                     try { cancelNotification(notifKey) } catch (_: Exception) {}
-                    guardarLog(prefs, "✅ Respondido una vez a $remitente")
+                    guardarLog(prefs, "✅ Respondido a $remitente")
                 }
             } catch (e: Exception) {
                 guardarLog(prefs, "❌ Error: ${e.message}")
